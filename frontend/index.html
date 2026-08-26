@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Mission Control — Autonomous Satellite Planner</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#0A0E14; --panel:#121826; --panel-2:#0D1220; --line:#23304A;
+    --amber:#FFB347; --cyan:#5EEAD4; --red:#FF5C5C; --green:#7CE0A0;
+    --text:#E6EDF3; --muted:#7C8BA1;
+    --mono: 'IBM Plex Mono', ui-monospace, monospace;
+    --sans: 'IBM Plex Sans', system-ui, sans-serif;
+  }
+  *{box-sizing:border-box;}
+  body{
+    margin:0; background:var(--bg); color:var(--text); font-family:var(--sans);
+    min-height:100vh;
+  }
+  a{color:var(--cyan);}
+  header{
+    display:flex; align-items:center; justify-content:space-between;
+    padding:16px 24px; border-bottom:1px solid var(--line);
+    background:linear-gradient(180deg, var(--panel-2), var(--bg));
+  }
+  .brand{display:flex; align-items:center; gap:12px;}
+  .brand .dot{width:10px;height:10px;border-radius:50%;background:var(--amber);
+    box-shadow:0 0 8px var(--amber); animation:pulse 2s infinite ease-in-out;}
+  @keyframes pulse{0%,100%{opacity:1;}50%{opacity:.35;}}
+  .brand h1{font-family:var(--mono); font-size:15px; letter-spacing:.14em;
+    text-transform:uppercase; margin:0; font-weight:600;}
+  .brand small{display:block; color:var(--muted); font-family:var(--mono); font-size:11px; margin-top:2px;}
+  .conn-status{font-family:var(--mono); font-size:12px; color:var(--muted); display:flex; align-items:center; gap:8px;}
+  .conn-status .led{width:8px;height:8px;border-radius:50%; background:var(--red);}
+  .conn-status.online .led{background:var(--green); box-shadow:0 0 6px var(--green);}
+
+  main{display:grid; grid-template-columns: 320px 1fr 300px; gap:1px; background:var(--line);
+       min-height:calc(100vh - 65px);}
+  @media (max-width: 980px){ main{grid-template-columns:1fr;} }
+
+  section{background:var(--bg); padding:20px;}
+  h2{font-family:var(--mono); font-size:11px; letter-spacing:.12em; text-transform:uppercase;
+     color:var(--muted); margin:0 0 14px 0; padding-bottom:8px; border-bottom:1px solid var(--line);}
+
+  /* --- Auth panel --- */
+  .auth-row{display:flex; gap:8px; margin-bottom:10px;}
+  input[type=text], input[type=password], input[type=number]{
+    background:var(--panel); border:1px solid var(--line); color:var(--text);
+    font-family:var(--mono); font-size:13px; padding:9px 10px; border-radius:4px; width:100%;
+  }
+  input:focus, button:focus, select:focus{outline:2px solid var(--cyan); outline-offset:1px;}
+  button{
+    background:var(--panel); border:1px solid var(--line); color:var(--text);
+    font-family:var(--mono); font-size:12px; letter-spacing:.05em; text-transform:uppercase;
+    padding:9px 14px; border-radius:4px; cursor:pointer; transition:border-color .15s, color .15s;
+  }
+  button:hover{border-color:var(--amber); color:var(--amber);}
+  button.primary{background:var(--amber); color:#1a1206; border-color:var(--amber); font-weight:600;}
+  button.primary:hover{opacity:.9; color:#1a1206;}
+  button.danger{border-color:var(--red);}
+  button.danger:hover{color:var(--red); border-color:var(--red);}
+  button:disabled{opacity:.4; cursor:not-allowed;}
+  .hint{color:var(--muted); font-size:11px; line-height:1.5; margin-top:6px;}
+
+  /* --- Telemetry cards --- */
+  .sat-card{background:var(--panel); border:1px solid var(--line); border-radius:6px;
+    padding:12px; margin-bottom:10px;}
+  .sat-card .row{display:flex; justify-content:space-between; align-items:center;}
+  .sat-id{font-family:var(--mono); font-weight:600; font-size:13px;}
+  .health-dot{width:8px;height:8px;border-radius:50%; background:var(--green);}
+  .health-dot.warn{background:var(--amber);}
+  .health-dot.crit{background:var(--red); animation:pulse 1s infinite;}
+  .battery-bar{height:5px; background:var(--line); border-radius:3px; margin-top:8px; overflow:hidden;}
+  .battery-fill{height:100%; background:var(--cyan);}
+  .sat-meta{font-family:var(--mono); font-size:10.5px; color:var(--muted); margin-top:6px;}
+
+  /* --- Chat --- */
+  #log{height:calc(100vh - 260px); overflow-y:auto; padding-right:6px;}
+  .msg{margin-bottom:14px; font-size:13.5px; line-height:1.55;}
+  .msg .who{font-family:var(--mono); font-size:10.5px; text-transform:uppercase; letter-spacing:.08em;
+    color:var(--muted); margin-bottom:4px;}
+  .msg.user .who{color:var(--cyan);}
+  .msg.agent .who{color:var(--amber);}
+  .msg .bubble{background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px 12px; white-space:pre-wrap;}
+  .msg.user .bubble{border-color:#2a4050;}
+  .composer{display:flex; gap:8px; margin-top:14px;}
+  .composer input{flex:1;}
+
+  /* --- Anomaly panel --- */
+  .field{margin-bottom:14px;}
+  .field label{display:block; font-family:var(--mono); font-size:11px; color:var(--muted);
+    margin-bottom:6px; text-transform:uppercase; letter-spacing:.06em;}
+  select{width:100%; background:var(--panel); border:1px solid var(--line); color:var(--text);
+    font-family:var(--mono); font-size:13px; padding:9px 10px; border-radius:4px;}
+  .status-line{font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:12px; line-height:1.6;}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="dot"></span>
+    <div>
+      <h1>Mission Control</h1>
+      <small>Autonomous Satellite Mission Planner</small>
+    </div>
+  </div>
+  <div class="conn-status" id="connStatus"><span class="led"></span><span id="connLabel">Disconnected</span></div>
+</header>
+
+<main>
+  <!-- LEFT: Auth + Constellation telemetry -->
+  <section>
+    <h2>Session</h2>
+    <div class="auth-row">
+      <input type="password" id="apiKey" placeholder="X-API-Key" autocomplete="off" />
+    </div>
+    <button class="primary" id="connectBtn" style="width:100%;">Connect</button>
+    <p class="hint">
+      Exchanges your API key for a short-lived session token — the key itself is
+      never sent on later requests. For a real deployment, don't type production
+      keys into a browser at all; proxy this exchange through your own backend/OAuth.
+    </p>
+
+    <h2 style="margin-top:22px;">Constellation</h2>
+    <div id="satList"><p class="hint">Connect to load live telemetry.</p></div>
+    <button id="refreshBtn" style="width:100%; margin-top:4px;">Refresh Telemetry</button>
+  </section>
+
+  <!-- CENTER: Chat with Mission Commander -->
+  <section>
+    <h2>Mission Commander — Console</h2>
+    <div id="log">
+      <div class="msg agent">
+        <div class="who">Mission Commander</div>
+        <div class="bubble">Standing by. Connect above, then send an imaging request — e.g. "Schedule high-priority imaging of 30.3°N, 78.0°E and check downlink options."</div>
+      </div>
+    </div>
+    <div class="composer">
+      <input type="text" id="chatInput" placeholder="Message the Mission Commander…" disabled />
+      <button class="primary" id="sendBtn" disabled>Send</button>
+    </div>
+  </section>
+
+  <!-- RIGHT: Anomaly injection -->
+  <section>
+    <h2>Inject Anomaly</h2>
+    <div class="field">
+      <label for="satSelect">Satellite</label>
+      <select id="satSelect">
+        <option>SAT-1</option><option>SAT-2</option><option>SAT-3</option><option>SAT-4</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="deltaInput">Battery Δ (%)</label>
+      <input type="number" id="deltaInput" value="-30" />
+    </div>
+    <button class="danger" id="anomalyBtn" style="width:100%;" disabled>Trigger Anomaly &amp; Re-plan</button>
+    <p class="hint">Simulates a battery event and runs the deterministic re-plan pipeline — watch the console for the Mission Commander's updated schedule.</p>
+    <div class="status-line" id="statusLine">Idle.</div>
+  </section>
+</main>
+
+<script>
+const API_BASE = "http://localhost:8000"; // point at your deployed Cloud Run URL in production
+let sessionToken = null;
+let sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
+
+const $ = (id) => document.getElementById(id);
+const connStatus = $("connStatus"), connLabel = $("connLabel");
+const log = $("log"), chatInput = $("chatInput"), sendBtn = $("sendBtn");
+const anomalyBtn = $("anomalyBtn"), statusLine = $("statusLine");
+
+function setConnected(on){
+  connStatus.classList.toggle("online", on);
+  connLabel.textContent = on ? "Connected" : "Disconnected";
+  chatInput.disabled = !on; sendBtn.disabled = !on; anomalyBtn.disabled = !on;
+}
+
+function addMessage(who, text, cls){
+  const div = document.createElement("div");
+  div.className = "msg " + cls;
+  div.innerHTML = `<div class="who">${who}</div><div class="bubble"></div>`;
+  div.querySelector(".bubble").textContent = text;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+async function connect(){
+  const key = $("apiKey").value.trim();
+  if(!key){ statusLine.textContent = "Enter an API key first."; return; }
+  try{
+    const res = await fetch(`${API_BASE}/auth/token`, {
+      method:"POST", headers:{ "X-API-Key": key }
+    });
+    if(!res.ok) throw new Error(`Auth failed (${res.status})`);
+    const data = await res.json();
+    sessionToken = data.access_token;
+    setConnected(true);
+    statusLine.textContent = `Session established. Token expires ${new Date(data.expires_at).toLocaleTimeString()}.`;
+    loadTelemetry();
+  }catch(err){
+    setConnected(false);
+    statusLine.textContent = "Connection failed: " + err.message;
+  }
+}
+
+async function authedFetch(path, options={}){
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers:{ ...(options.headers||{}), "Authorization": `Bearer ${sessionToken}`, "Content-Type":"application/json" }
+  });
+  if(res.status === 401){ setConnected(false); throw new Error("Session expired — reconnect."); }
+  if(!res.ok) throw new Error(`Request failed (${res.status})`);
+  return res.json();
+}
+
+function healthClass(sat){
+  if(sat.battery_pct < 25) return "crit";
+  if(sat.battery_pct < 50) return "warn";
+  return "";
+}
+
+async function loadTelemetry(){
+  if(!sessionToken) return;
+  try{
+    const data = await authedFetch("/state");
+    const el = $("satList"); el.innerHTML = "";
+    data.satellites.forEach(sat => {
+      const card = document.createElement("div");
+      card.className = "sat-card";
+      card.innerHTML = `
+        <div class="row">
+          <span class="sat-id">${sat.satellite_id}</span>
+          <span class="health-dot ${healthClass(sat)}"></span>
+        </div>
+        <div class="battery-bar"><div class="battery-fill" style="width:${sat.battery_pct}%"></div></div>
+        <div class="sat-meta">BAT ${sat.battery_pct}% · LAT ${sat.latitude}° · LON ${sat.longitude}°</div>`;
+      el.appendChild(card);
+    });
+  }catch(err){ statusLine.textContent = "Telemetry error: " + err.message; }
+}
+
+async function sendChat(){
+  const text = chatInput.value.trim();
+  if(!text) return;
+  addMessage("You", text, "user");
+  chatInput.value = ""; sendBtn.disabled = true;
+  try{
+    const data = await authedFetch("/chat", {
+      method:"POST", body: JSON.stringify({ session_id: sessionId, message: text })
+    });
+    addMessage("Mission Commander", data.reply, "agent");
+  }catch(err){ addMessage("System", err.message, "agent"); }
+  finally{ sendBtn.disabled = false; }
+}
+
+async function triggerAnomaly(){
+  const satellite_id = $("satSelect").value;
+  const battery_delta_pct = parseFloat($("deltaInput").value);
+  anomalyBtn.disabled = true;
+  statusLine.textContent = `Injecting anomaly on ${satellite_id}…`;
+  addMessage("System", `Anomaly injected: ${satellite_id} battery Δ ${battery_delta_pct}%`, "user");
+  try{
+    const data = await authedFetch("/anomaly", {
+      method:"POST", body: JSON.stringify({ satellite_id, battery_delta_pct, session_id: sessionId })
+    });
+    addMessage("Mission Commander", data.reply, "agent");
+    statusLine.textContent = "Re-plan complete.";
+    loadTelemetry();
+  }catch(err){ statusLine.textContent = "Anomaly injection failed: " + err.message; }
+  finally{ anomalyBtn.disabled = false; }
+}
+
+$("connectBtn").addEventListener("click", connect);
+$("refreshBtn").addEventListener("click", loadTelemetry);
+$("sendBtn").addEventListener("click", sendChat);
+$("anomalyBtn").addEventListener("click", triggerAnomaly);
+chatInput.addEventListener("keydown", (e) => { if(e.key === "Enter") sendChat(); });
+$("apiKey").addEventListener("keydown", (e) => { if(e.key === "Enter") connect(); });
+</script>
+</body>
+</html>
