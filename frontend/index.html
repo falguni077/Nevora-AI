@@ -95,10 +95,31 @@
   select{width:100%; background:var(--panel); border:1px solid var(--line); color:var(--text);
     font-family:var(--mono); font-size:13px; padding:9px 10px; border-radius:4px;}
   .status-line{font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:12px; line-height:1.6;}
+
+    /* Loading spinner */
+  .spinner{width:12px;height:12px;border-radius:50%;border:2px solid rgba(255,255,255,.25);
+    border-top-color:currentColor; display:inline-block; margin-right:6px; vertical-align:middle;
+    animation:spin-b .7s linear infinite;}
+  @keyframes spin-b{ to{ transform:rotate(360deg); } }
+
+  /* Error/success toasts */
+  #toastStack{position:fixed; top:16px; right:16px; z-index:1000; display:flex; flex-direction:column; gap:8px;}
+  .toast{font-family:var(--mono); font-size:12px; background:var(--panel); border:1px solid var(--line);
+    border-left:3px solid var(--red); color:var(--text); padding:10px 12px; border-radius:4px;
+    box-shadow:0 6px 18px rgba(0,0,0,.4);}
+  .toast.success{border-left-color:var(--green);}
+
+  /* Orbit visualization */
+  .orbit-wrap{padding:10px 24px 0;}
+  #orbitSvg{display:block; width:100%; height:90px;}
+  .orbit-ring{fill:none; stroke:var(--line); stroke-width:1;}
+  .sat-dot{fill:var(--cyan);}
+  .sat-dot.warn{fill:var(--amber);}
+  .sat-dot.crit{fill:var(--red);}
 </style>
 </head>
 <body>
-
+<div id="toastStack"></div>
 <header>
   <div class="brand">
     <span class="dot"></span>
@@ -109,7 +130,14 @@
   </div>
   <div class="conn-status" id="connStatus"><span class="led"></span><span id="connLabel">Disconnected</span></div>
 </header>
-
+<div class="orbit-wrap">
+  <svg id="orbitSvg" viewBox="0 0 400 90">
+    <circle cx="200" cy="45" r="16" fill="#102338"></circle>
+    <ellipse class="orbit-ring" cx="200" cy="45" rx="80" ry="26"></ellipse>
+    <ellipse class="orbit-ring" cx="200" cy="45" rx="140" ry="38"></ellipse>
+    <g id="satMarkers"></g>
+  </svg>
+</div>
 <main>
   <!-- LEFT: Auth + Constellation telemetry -->
   <section>
@@ -117,7 +145,7 @@
     <div class="auth-row">
       <input type="password" id="apiKey" placeholder="X-API-Key" autocomplete="off" />
     </div>
-    <button class="primary" id="connectBtn" style="width:100%;">Connect</button>
+  <button class="primary" id="connectBtn" style="width:100%;" onclick="connect()">Connect</button>
     <p class="hint">
       Exchanges your API key for a short-lived session token — the key itself is
       never sent on later requests. For a real deployment, don't type production
@@ -139,8 +167,8 @@
       </div>
     </div>
     <div class="composer">
-      <input type="text" id="chatInput" placeholder="Message the Mission Commander…" disabled />
-      <button class="primary" id="sendBtn" disabled>Send</button>
+      <input type="text" id="chatInput" placeholder="Message the Mission Commander…" />
+<button class="primary" id="sendBtn">Send</button>
     </div>
   </section>
 
@@ -164,11 +192,37 @@
 </main>
 
 <script>
-const API_BASE = "http://localhost:8000"; // point at your deployed Cloud Run URL in production
+const API_BASE = "http://127.0.0.1:8000";
+ // point at your deployed Cloud Run URL in production
 let sessionToken = null;
 let sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
-
+let savedApiKey = null;
+let refreshTimer = null;
+let lastMessageId = 0;
+let pollTimer = null;
 const $ = (id) => document.getElementById(id);
+function showToast(message, type = "error"){
+  const stack = $("toastStack");
+  const el = document.createElement("div");
+  el.className = "toast " + type;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+function renderOrbit(satellites){
+  const g = $("satMarkers");
+  if(!g || !satellites) return;
+  g.innerHTML = "";
+  satellites.forEach((sat, i) => {
+    const angle = (((sat.longitude ?? i * 90) + 180) / 360) * 2 * Math.PI;
+    const r = i % 2 === 0 ? { rx: 80, ry: 26 } : { rx: 140, ry: 38 };
+    const x = 200 + r.rx * Math.cos(angle);
+    const y = 45 + r.ry * Math.sin(angle);
+    const cls = sat.battery_pct < 25 ? "crit" : sat.battery_pct < 50 ? "warn" : "";
+    g.insertAdjacentHTML("beforeend", `<circle class="sat-dot ${cls}" cx="${x}" cy="${y}" r="4"></circle>`);
+  });
+}
 const connStatus = $("connStatus"), connLabel = $("connLabel");
 const log = $("log"), chatInput = $("chatInput"), sendBtn = $("sendBtn");
 const anomalyBtn = $("anomalyBtn"), statusLine = $("statusLine");
@@ -177,8 +231,8 @@ function setConnected(on){
   connStatus.classList.toggle("online", on);
   connLabel.textContent = on ? "Connected" : "Disconnected";
   chatInput.disabled = !on; sendBtn.disabled = !on; anomalyBtn.disabled = !on;
+  if(on) startPolling(); else stopPolling();
 }
-
 function addMessage(who, text, cls){
   const div = document.createElement("div");
   div.className = "msg " + cls;
@@ -188,23 +242,53 @@ function addMessage(who, text, cls){
   log.scrollTop = log.scrollHeight;
 }
 
-async function connect(){
-  const key = $("apiKey").value.trim();
-  if(!key){ statusLine.textContent = "Enter an API key first."; return; }
+async function connect(silent = false){
+  const key = silent ? savedApiKey : $("apiKey").value.trim();
+  if(!key){ statusLine.textContent = "Enter an API key first."; showToast("Enter an API key first."); return; }
+  savedApiKey = key;
+  connectBtn.disabled = true;
+  connectBtn.innerHTML = '<span class="spinner"></span>Connecting…';
   try{
-    const res = await fetch(`${API_BASE}/auth/token`, {
-      method:"POST", headers:{ "X-API-Key": key }
-    });
-    if(!res.ok) throw new Error(`Auth failed (${res.status})`);
-    const data = await res.json();
+const res = await fetch(`${API_BASE}/auth/token`, {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    "X-API-Key": key
+  }
+});
+
+const data = await res.json();   // 👈 VERY IMPORTANT
+
+if (!res.ok) {
+  throw new Error(data.detail || "Connection failed");
+}
+
+// ✅ SAVE TOKEN
+sessionToken = data.access_token;
+
+// ✅ UPDATE UI
+statusLine.textContent = "Connected";
     sessionToken = data.access_token;
+       
+    scheduleRefresh(data.expires_at);
     setConnected(true);
     statusLine.textContent = `Session established. Token expires ${new Date(data.expires_at).toLocaleTimeString()}.`;
     loadTelemetry();
-  }catch(err){
+    }catch(err){
     setConnected(false);
     statusLine.textContent = "Connection failed: " + err.message;
+    showToast("Connection failed: " + err.message);
   }
+  finally{
+       connectBtn.disabled = false; 
+       connectBtn.innerHTML = "Connect";
+  }
+}
+function scheduleRefresh(expiresAt){
+  if(refreshTimer) clearTimeout(refreshTimer);
+  const msUntilExpiry = new Date(expiresAt).getTime() - Date.now();
+  const refreshIn = Math.max(msUntilExpiry - 30000, 5000); // refresh 30s before expiry
+  refreshTimer = setTimeout(() => connect(true), refreshIn);
 }
 
 async function authedFetch(path, options={}){
@@ -212,9 +296,40 @@ async function authedFetch(path, options={}){
     ...options,
     headers:{ ...(options.headers||{}), "Authorization": `Bearer ${sessionToken}`, "Content-Type":"application/json" }
   });
-  if(res.status === 401){ setConnected(false); throw new Error("Session expired — reconnect."); }
+ if(res.status === 401){
+  if(savedApiKey){
+    await connect(true);
+    const retry = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers:{ ...(options.headers||{}), "Authorization": `Bearer ${sessionToken}`, "Content-Type":"application/json" }
+    });
+    if(retry.ok) return retry.json();
+  }
+  setConnected(false);
+  throw new Error("Session expired — reconnect.");
+}
   if(!res.ok) throw new Error(`Request failed (${res.status})`);
   return res.json();
+}
+async function pollInbox(){
+  if(!sessionToken) return;
+  try{
+    const data = await authedFetch(`/inbox?session_id=${encodeURIComponent(sessionId)}&since=${lastMessageId}`);
+    data.messages.forEach(m => {
+      lastMessageId = Math.max(lastMessageId, m.id);
+      addMessage("Mission Commander", m.text, "agent");
+    });
+  }catch(err){ /* stay quiet on individual poll failures to avoid toast spam */ }
+}
+
+function startPolling(){
+  if(pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(pollInbox, 5000);
+}
+
+function stopPolling(){
+  if(pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
 }
 
 function healthClass(sat){
@@ -239,8 +354,12 @@ async function loadTelemetry(){
         <div class="battery-bar"><div class="battery-fill" style="width:${sat.battery_pct}%"></div></div>
         <div class="sat-meta">BAT ${sat.battery_pct}% · LAT ${sat.latitude}° · LON ${sat.longitude}°</div>`;
       el.appendChild(card);
-    });
-  }catch(err){ statusLine.textContent = "Telemetry error: " + err.message; }
+        });
+    renderOrbit(data.satellites);
+  }catch(err){
+    statusLine.textContent = "Telemetry error: " + err.message;
+    showToast("Telemetry error: " + err.message);
+  }
 }
 
 async function sendChat(){
@@ -253,8 +372,13 @@ async function sendChat(){
       method:"POST", body: JSON.stringify({ session_id: sessionId, message: text })
     });
     addMessage("Mission Commander", data.reply, "agent");
-  }catch(err){ addMessage("System", err.message, "agent"); }
-  finally{ sendBtn.disabled = false; }
+    }catch(err){
+    statusLine.textContent = "Chat message failed: " + err.message;
+    showToast("Chat message failed: " + err.message);
+  }
+  finally{
+    sendBtn.disabled = false;
+  }
 }
 
 async function triggerAnomaly(){
