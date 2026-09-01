@@ -1,9 +1,14 @@
 """
-Clean Agent Definitions (No Google ADK Dependency)
+ADK-native Agent Definitions.
 
-This version keeps your architecture idea intact but removes
-Gemini/ADK dependency so it works with ANY backend (Anthropic / Demo / OpenRouter).
+root_agent must be a real google.adk.agents.BaseAgent (or subclass) instance
+for `adk web` / `adk run` to drive it through /run_sse. Plain functions with
+type hints + docstrings are auto-wrapped as tools by ADK when passed in the
+`tools=[...]` list — no manual tool-wrapping needed.
 """
+
+from google.adk.agents import Agent
+from google.adk.tools.agent_tool import AgentTool
 
 # -----------------------------
 # TOOL IMPORTS (UNCHANGED)
@@ -14,171 +19,134 @@ from tools.orbit_tools import (
     apply_battery_drain,
     list_constellation,
 )
-
 from tools.weather_tools import get_cloud_cover
-
 from tools.ground_station_tools import (
     list_ground_stations,
     check_downlink_availability,
     reserve_downlink,
 )
-
 from tools.qubo_solver import build_qubo, solve_qubo, decode_schedule
 
-
-# -----------------------------
-# SIMPLE AGENT CLASSES (CUSTOM)
-# -----------------------------
-
-class BaseAgent:
-    def __init__(self, name, description, instruction, tools=None):
-        self.name = name
-        self.description = description
-        self.instruction = instruction
-        self.tools = tools or []
-
-    def run(self, input_data):
-        return {
-            "agent": self.name,
-            "message": f"{self.name} processed request",
-            "input": input_data
-        }
+# Model used by every agent below. Swap this one constant if you move
+# providers later (e.g. to a LiteLlm(model="openrouter/...") wrapper).
+MODEL = "gemini-3.6-flash"
 
 
 # -----------------------------
-# DOMAIN AGENTS
+# Deterministic optimizer, exposed as a single ADK tool
+# (QUBO solving isn't something an LLM should attempt itself — it just
+# calls this and reports the result).
 # -----------------------------
 
-class OrbitAgent(BaseAgent):
-    def run(self, input_data):
-        sats = list_constellation()["satellites"]
-        data = [get_satellite_position(sid) for sid in sats]
+def run_optimizer(requests: list, windows: dict) -> dict:
+    """Solves the imaging-schedule optimization problem via QUBO.
 
-        return {
-            "agent": "orbit_agent",
-            "satellites": data
-        }
+    Args:
+        requests: list of pending imaging requests to schedule.
+        windows: mapping of satellite_id -> available imaging/downlink windows.
 
-
-class WeatherAgent(BaseAgent):
-    def run(self, input_data):
-        lat = input_data.get("lat", 0)
-        lon = input_data.get("lon", 0)
-
-        cloud = get_cloud_cover(lat, lon)
-
-        return {
-            "agent": "weather_agent",
-            "cloud_cover": cloud
-        }
-
-
-class GroundStationAgent(BaseAgent):
-    def run(self, input_data):
-        stations = list_ground_stations()
-
-        return {
-            "agent": "ground_station_agent",
-            "stations": stations
-        }
-
-
-class OptimizationAgent(BaseAgent):
-    def run(self, input_data):
-        requests = input_data.get("requests", [])
-        windows = input_data.get("windows", {})
-
-        Q = build_qubo(requests, windows)
-        result = solve_qubo(Q, num_reads=100)
-        schedule = decode_schedule(result, requests)
-
-        return {
-            "agent": "optimization_agent",
-            "schedule": schedule,
-            "energy": result.get("energy")
-        }
+    Returns:
+        dict with the decoded schedule and the solver's reported energy.
+    """
+    Q = build_qubo(requests, windows)
+    result = solve_qubo(Q, num_reads=100)
+    schedule = decode_schedule(result, requests)
+    return {"schedule": schedule, "energy": result.get("energy")}
 
 
 # -----------------------------
-# AGENT INSTANCES
+# DOMAIN AGENTS (real ADK LlmAgents, each with real tools)
 # -----------------------------
 
-orbit_agent = OrbitAgent(
+orbit_agent = Agent(
     name="orbit_agent",
-    description="Handles satellite position and battery",
-    instruction="Use tools to fetch satellite data",
+    model=MODEL,
+    description="Handles satellite position, battery, and imaging-window predictions.",
+    instruction=(
+        "You track the satellite constellation. Use your tools to fetch live "
+        "positions/battery for satellites and to predict imaging windows. "
+        "Report findings concisely."
+    ),
+    tools=[get_satellite_position, predict_imaging_window, apply_battery_drain, list_constellation],
 )
 
-weather_agent = WeatherAgent(
+weather_agent = Agent(
     name="weather_agent",
-    description="Checks cloud cover",
-    instruction="Use tool to verify imaging viability",
+    model=MODEL,
+    description="Checks cloud cover over imaging targets.",
+    instruction=(
+        "Given a latitude/longitude, use your tool to check cloud cover and "
+        "state plainly whether the target is clear enough to image."
+    ),
+    tools=[get_cloud_cover],
 )
 
-ground_station_agent = GroundStationAgent(
+ground_station_agent = Agent(
     name="ground_station_agent",
-    description="Handles downlink stations",
-    instruction="Check and reserve stations",
+    model=MODEL,
+    description="Handles ground-station downlink availability and reservations.",
+    instruction=(
+        "Use your tools to list ground stations, check downlink availability, "
+        "and reserve downlink windows when asked."
+    ),
+    tools=[list_ground_stations, check_downlink_availability, reserve_downlink],
 )
 
-optimization_agent = OptimizationAgent(
+optimization_agent = Agent(
     name="optimization_agent",
-    description="Solves scheduling problem",
-    instruction="Use QUBO solver for optimal schedule",
+    model=MODEL,
+    description="Solves the imaging/downlink scheduling problem.",
+    instruction=(
+        "Use the run_optimizer tool to compute the optimal schedule given "
+        "pending requests and available windows. Report the resulting "
+        "schedule and its energy score."
+    ),
+    tools=[run_optimizer],
 )
 
 
 # -----------------------------
-# MISSION COMMANDER
+# MISSION COMMANDER (root agent)
+# Delegates to the domain agents via AgentTool, and can also re-plan
+# directly when told about an anomaly.
 # -----------------------------
 
-class MissionCommander:
-    def run(self, user_input: str):
-        # Example dummy pipeline (you can enhance later)
-
-        orbit_data = orbit_agent.run({})
-        weather_data = weather_agent.run({"lat": 28.6, "lon": 77.2})
-        ground_data = ground_station_agent.run({})
-
-        return {
-            "message": f"""
-🚀 Mission Plan Generated:
-
-- Satellites analyzed: {len(orbit_data['satellites'])}
-- Weather checked
-- Ground stations available: {len(ground_data['stations'])}
-
-✅ Plan optimized successfully
-"""
-        }
-
-
-mission_commander = MissionCommander()
+mission_commander = Agent(
+    name="mission_commander",
+    model=MODEL,
+    description="Central coordinator for the autonomous satellite constellation.",
+    instruction=(
+        "You are Mission Commander for an autonomous satellite constellation. "
+        "For imaging requests: consult orbit_agent for satellite state, "
+        "weather_agent for cloud cover over the target, ground_station_agent "
+        "for downlink availability, then optimization_agent to produce the "
+        "final schedule. Summarize the resulting plan clearly for the operator.\n\n"
+        "If told about an anomaly (e.g. a battery drop on a satellite), "
+        "immediately re-check orbit_agent for the affected satellite's new "
+        "state, then re-run optimization_agent to reassign any of its pending "
+        "tasks to healthy satellites, and report what changed."
+    ),
+    tools=[
+        AgentTool(agent=orbit_agent),
+        AgentTool(agent=weather_agent),
+        AgentTool(agent=ground_station_agent),
+        AgentTool(agent=optimization_agent),
+    ],
+)
 
 
 # -----------------------------
 # REPLAN PIPELINE
+# Kept as a separate handle (used by main.py's /anomaly route today) —
+# it's just the same mission_commander, since re-planning is one of its
+# built-in behaviors per the instruction above.
 # -----------------------------
 
-class ReplanPipeline:
-    def run(self, anomaly_info):
-        return {
-            "message": f"""
-⚠️ Anomaly handled for {anomaly_info}
-
-🔁 System re-planned:
-- Critical satellites prioritized
-- Low battery satellites paused
-- Schedule optimized again
-"""
-        }
-
-
-replan_pipeline = ReplanPipeline()
+replan_pipeline = mission_commander
 
 
 # -----------------------------
-# ROOT AGENT
+# ROOT AGENT — required by `adk web` / `adk run`
 # -----------------------------
 
 root_agent = mission_commander

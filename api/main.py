@@ -13,13 +13,21 @@ load_dotenv()   # ✅ MUST BE FIRST
 from dotenv import load_dotenv
 load_dotenv()
 
-from openai import OpenAI
-import os
-print("KEY:", os.getenv("OPENAI_API_KEY"))
-client = OpenAI(
-    api_key=os.getenv("OPENAI_API_KEY"),
-    base_url="https://openrouter.ai/api/v1"
-)
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types as genai_types
+from agents.agents import mission_commander
+
+APP_NAME = "satellite_mission_planner"
+session_service = InMemorySessionService()
+commander_runner = Runner(agent=mission_commander, app_name=APP_NAME, session_service=session_service)
+
+async def _session_exists(session_id: str, user_id: str) -> bool:
+    try:
+        s = await session_service.get_session(app_name=APP_NAME, user_id=user_id, session_id=session_id)
+        return s is not None
+    except Exception:
+        return False
 
 # FastAPI
 from fastapi import FastAPI, Depends, Request
@@ -123,30 +131,28 @@ def get_token(request: Request, api_key: str = Depends(verify_api_key)):
 @app.post("/chat", response_model=ChatResponse)
 @limiter.limit("20/minute")
 async def chat(request: Request, body: ChatRequest, client_id: str = Depends(verify_session_token)):
+    if not await _session_exists(body.session_id, client_id):
+        await session_service.create_session(app_name=APP_NAME, user_id=client_id, session_id=body.session_id)
 
+    content = genai_types.Content(role="user", parts=[genai_types.Part(text=body.message)])
+    reply_text = ""
     try:
-        response = client.chat.completions.create(
-            model="openrouter/auto",
-            messages=[
-                {"role": "user", "content": body.message}
-            ],
-            max_tokens=200
-        )
-
-        # SAFE parsing (important)
-        reply_text = response.choices[0].message.content if response.choices else "(no response)"
-
-        return {"reply": reply_text}
-
+        async for event in commander_runner.run_async(
+            user_id=client_id, session_id=body.session_id, new_message=content
+        ):
+            if event.is_final_response() and event.content and event.content.parts:
+                for part in event.content.parts:
+                    if getattr(part, "text", None):
+                        reply_text += part.text
     except Exception as e:
         print("ERROR:", str(e))
         return {"reply": f"Error: {str(e)}"}
+    return {"reply": reply_text or "(no response)"}
 # ---------------- ANOMALY ----------------
 
 @app.post("/anomaly", response_model=ChatResponse)
 @limiter.limit("10/minute")
 async def trigger_anomaly(request: Request, body: AnomalyRequest, client_id: str = Depends(verify_session_token)):
-
     drain_result = apply_battery_drain(body.satellite_id, body.battery_delta_pct)
 
     prompt = (
@@ -155,21 +161,23 @@ async def trigger_anomaly(request: Request, body: AnomalyRequest, client_id: str
         "Re-plan satellite schedule."
     )
 
+    if not await _session_exists(body.session_id, client_id):
+        await session_service.create_session(app_name=APP_NAME, user_id=client_id, session_id=body.session_id)
+
+    content = genai_types.Content(role="user", parts=[genai_types.Part(text=prompt)])
+    reply_text = ""
     try:
-        response = client.chat.completions.create(
-            model="openrouter/auto",
-            messages=[
-                {"role": "user", "content": prompt}
-            ],
-            max_tokens=200
-        )
-
-        reply_text = response.choices[0].message.content
-        return {"reply": reply_text}
-
+        async for event in commander_runner.run_async(
+            user_id=client_id, session_id=body.session_id, new_message=content
+        ):
+            if event.is_final_response() and event.content and event.content.parts:
+                for part in event.content.parts:
+                    if getattr(part, "text", None):
+                        reply_text += part.text
     except Exception as e:
         print("ERROR:", str(e))
         return {"reply": f"Error: {str(e)}"}
+    return {"reply": reply_text or "(no response)"}
 
 # ---------------- OTHER ----------------
 
