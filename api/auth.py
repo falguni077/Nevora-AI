@@ -14,6 +14,12 @@ Design:
 import hmac
 import time
 from datetime import datetime, timedelta, timezone
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
+
+print("API KEY:", os.getenv("OpenAI_API_KEY"))  # 👈 debug
 
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
@@ -29,15 +35,20 @@ def _timing_safe_in(candidate: str, valid_keys: set[str]) -> bool:
     return any(hmac.compare_digest(candidate, k) for k in valid_keys)
 
 
-def verify_api_key(api_key: str = Security(api_key_header)) -> str:
-    """Used only on the /auth/token exchange endpoint."""
-    if not api_key or not _timing_safe_in(api_key, settings.MISSION_API_KEYS):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing API key",
-        )
-    return api_key
+from fastapi import Request, HTTPException
 
+def verify_api_key(request: Request):
+    api_key = request.headers.get("X-API-Key")  # 👈 manually read
+
+    print("DEBUG HEADER:", api_key)  # debug
+
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Enter an API key first")
+
+    if api_key != "dev-local-key-change-me":
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    return api_key
 
 def issue_session_token(client_id: str) -> dict:
     expire = datetime.now(timezone.utc) + timedelta(minutes=settings.JWT_EXPIRY_MINUTES)
